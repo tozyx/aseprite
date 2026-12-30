@@ -1,0 +1,145 @@
+name: Aseprite Windows x64 Portable (简体中文)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check password for non-private repositories
+        if: github.event.repository.private != true
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:ZIP_PASSWORD)) {
+            throw 'Set ZIP_PASSWORD in Settings > Secrets and variables > Actions'
+          }
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Download Skia m124, Chinese translation and Fusion Pixel
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:RUNNER_TEMP
+          function Get-BuildFile($url, $path) {
+            curl.exe -fSL --retry 4 --retry-all-errors --connect-timeout 30 -o $path $url
+            if ($LASTEXITCODE -ne 0) { throw "Download failed: $url" }
+          }
+          Get-BuildFile 'https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-Windows-Release-x64.zip' 'skia.zip'
+          7z x skia.zip -oskia -y | Out-Null
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path skia/out/Release-x64/skia.lib)) { throw 'Invalid Skia archive' }
+
+          Get-BuildFile 'https://raw.githubusercontent.com/aseprite/strings/main/zh_Hans.ini' 'zh_Hans.ini'
+          Get-BuildFile 'https://github.com/TakWolf/fusion-pixel-font/releases/download/2026.11.10/fusion-pixel-font-10px-proportional-ttf-v2026.11.10.zip' 'fusion.zip'
+          if ((Get-FileHash fusion.zip -Algorithm SHA256).Hash -ne 'cccdaef5abca366b014895981c1856e7831e617a0cff7f2326515848fd5c0935') {
+            throw 'Fusion Pixel checksum mismatch'
+          }
+          Expand-Archive fusion.zip -DestinationPath fusion
+
+      - name: Compile Aseprite with MSVC x64
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "SKIA=%RUNNER_TEMP%\skia"
+          cmake -S . -B build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo ^
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ^
+            -DLAF_BACKEND=skia ^
+            "-DSKIA_DIR=%SKIA%" ^
+            "-DSKIA_LIBRARY_DIR=%SKIA%\out\Release-x64" ^
+            "-DSKIA_LIBRARY=%SKIA%\out\Release-x64\skia.lib" || exit /b 1
+          cmake --build build --target aseprite --parallel 4 || exit /b 1
+
+      - name: Stage portable files and OpenSSL runtime
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/Aseprite"
+          Copy-Item build/bin/* $dir.FullName -Recurse -Exclude *.pdb,*.ilk,*.lib,*.exp,gen.exe
+          Set-Location $dir.FullName
+          if (!(Test-Path data/gui.xml)) { throw 'Missing UI resources' }
+          $gitRoot = Split-Path (Split-Path (Get-Command git.exe).Source)
+          $sources = @(
+            "$env:ProgramFiles\OpenSSL-Win64\bin"
+            "$gitRoot\mingw64\bin"
+            "$env:ProgramFiles\Git\mingw64\bin"
+          ) + ($env:PATH -split ';')
+          $crypto = 'libcrypto-3-x64.dll'
+          if (!(Test-Path $crypto)) {
+            $bin = $sources | Where-Object { $_ -and (Test-Path -LiteralPath "$_\$crypto") } | Select-Object -First 1
+            if (!$bin) { throw "Missing $crypto" }
+            Copy-Item "$bin\$crypto" .
+            if (Test-Path "$bin\libssl-3-x64.dll") { Copy-Item "$bin\libssl-3-x64.dll" . }
+          }
+
+      - name: Configure Chinese pixel UI
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location "$env:RUNNER_TEMP/Aseprite"
+          $lang = "$env:RUNNER_TEMP/zh_Hans.ini"
+          if (!(Select-String -Path $lang -Pattern '^display_name\s*=.*中文' -Quiet)) { throw 'Invalid translation' }
+          Copy-Item $lang data/strings/zh_Hans.ini
+          $font = 'fusion-pixel-10px-proportional-zh_hans.ttf'
+          $src = "$env:RUNNER_TEMP/fusion"
+          Copy-Item "$src/$font" data/fonts/
+          Copy-Item "$src/OFL.txt" data/fonts/Fusion-Pixel-OFL.txt
+          Copy-Item "$src/LICENSES" data/fonts/Fusion-Pixel-LICENSES -Recurse
+          $path = (Resolve-Path data/fonts/fonts.xml).Path
+          [xml]$doc = Get-Content $path -Raw -Encoding utf8
+          $unicode = $doc.SelectSingleNode('/fonts/font[@name="Unicode"]')
+          $unicode.SetAttribute('file_win', 'msyh.ttc')
+          $pixel = $doc.CreateElement('font')
+          $pixel.SetAttribute('name', 'Fusion Pixel SC')
+          $pixel.SetAttribute('type', 'truetype')
+          $pixel.SetAttribute('file', $font)
+          $pixel.InnerXml = '<fallback font="Unicode" size="10" />'
+          [void]$doc.DocumentElement.InsertAfter($pixel, $unicode)
+          foreach ($name in 'Aseprite','Aseprite Mini') {
+            $node = $doc.SelectSingleNode("/fonts/font[@name='$name']/fallback")
+            if (!$node) { throw "Missing fallback for $name" }
+            $node.SetAttribute('font', 'Fusion Pixel SC')
+            $node.SetAttribute('size', '10')
+          }
+          $doc.Save($path)
+          @('[general]', 'language = zh_Hans', 'screen_scale = 2') | Set-Content aseprite.ini -Encoding utf8NoBOM
+
+      - name: Test startup without runner libraries on PATH
+        run: |
+          Set-Location "$env:RUNNER_TEMP/Aseprite"
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $test = Start-Process .\aseprite.exe -ArgumentList '--version' -NoNewWindow -PassThru
+          if (!$test.WaitForExit(30000)) { $test.Kill(); throw 'Startup timed out' }
+          if ($test.ExitCode -ne 0) { throw "Startup failed: $($test.ExitCode)" }
+          if (!(Select-String -Path aseprite.ini -Pattern '^language\s*=\s*zh_Hans' -Quiet)) { throw 'Missing Chinese preference' }
+
+      - name: Package portable ZIP
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+        run: |
+          Set-Location $env:RUNNER_TEMP
+          $options = @()
+          if ($env:PRIVATE_REPO -ne 'true') {
+            if ([string]::IsNullOrWhiteSpace($env:ZIP_PASSWORD)) { throw 'Missing ZIP_PASSWORD' }
+            $options = @('-mem=AES256', "-p$env:ZIP_PASSWORD")
+          }
+          7z a -tzip @options Aseprite-Windows-x64-zh-Hans.zip Aseprite
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aseprite-Windows-x64-zh-Hans-${{ github.sha }}
+          path: ${{ runner.temp }}/Aseprite-Windows-x64-zh-Hans.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
